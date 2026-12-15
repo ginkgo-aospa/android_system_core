@@ -22,12 +22,14 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <netinet/in.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/select.h>
@@ -95,6 +97,8 @@ using android::base::Timer;
 using android::base::Trim;
 using android::base::unique_fd;
 using android::base::WriteStringToFile;
+
+static bool weaken_prop_override_security = false;
 using android::properties::BuildTrie;
 using android::properties::ParsePropertyInfoFile;
 using android::properties::PropertyInfoAreaFile;
@@ -396,8 +400,9 @@ static std::optional<uint32_t> PropertySet(const std::string& name, const std::s
     } else {
         prop_info* pi = (prop_info*)__system_property_find(name.c_str());
         if (pi != nullptr) {
-            // ro.* properties are actually "write-once".
-            if (StartsWith(name, "ro.")) {
+            // ro.* properties are actually "write-once", unless overridden for spoofing/vbmeta.
+            if (StartsWith(name, "ro.") && !weaken_prop_override_security &&
+                !StartsWith(name, "ro.boot.vbmeta.")) {
                 *error = "Read-only property was already set";
                 return {PROP_ERROR_READ_ONLY_PROPERTY};
             }
@@ -494,6 +499,11 @@ bool CheckControlPropertyPerms(const std::string& name, const std::string& value
     return CheckMacPerms(control_string_full, target_context_full, source_context.c_str(), cr);
 }
 
+static bool is_vbmeta_exempt(const std::string& name, const std::string& source_context) {
+    return StartsWith(name, "ro.boot.vbmeta.") &&
+           StartsWith(source_context, "u:r:system_server:");
+}
+
 // This returns one of the enum of PROP_SUCCESS or PROP_ERROR*.
 uint32_t CheckPermissions(const std::string& name, const std::string& value,
                           const std::string& source_context, const ucred& cr, std::string* error) {
@@ -516,7 +526,8 @@ uint32_t CheckPermissions(const std::string& name, const std::string& value,
     const char* type = nullptr;
     property_info_area->GetPropertyInfo(name.c_str(), &target_context, &type);
 
-    if (!CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
+    if (!is_vbmeta_exempt(name, source_context) &&
+        !CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
         // Info about contexts are available also in the selinux denials in the kernel message,
         // but they may be suppressed by the ratelimiter, in which case this log from init can be
         // helpful.
@@ -1245,6 +1256,52 @@ void PropertyLoadBootDefaults() {
     property_initialize_ro_cpu_abilist();
     property_initialize_ro_vendor_api_level();
 
+    if (SPOOF_SAFETYNET && !IsRecoveryMode()) {
+        weaken_prop_override_security = true;
+        const std::pair<const char*, const char*> props[] = {
+            {"ro.boot.flash.locked", "1"},
+            {"ro.boot.vbmeta.device_state", "locked"},
+            {"ro.boot.vbmeta.hash_alg", "sha256"},
+            {"ro.boot.vbmeta.avb_version", "1.0"},
+            {"ro.boot.vbmeta.invalidate_on_error", "yes"},
+            {"ro.boot.verifiedbootstate", "green"},
+            {"ro.boot.veritymode", "enforcing"},
+            {"ro.boot.warranty_bit", "0"},
+            {"ro.warranty_bit", "0"},
+            {"ro.debuggable", "0"},
+            {"ro.force.debuggable", "0"},
+            {"ro.adb.secure", "1"},
+            {"ro.secure", "1"},
+            {"ro.bootimage.build.type", "user"},
+            {"ro.build.type", "user"},
+            {"ro.build.keys", "release-keys"},
+            {"ro.build.tags", "release-keys"},
+            {"ro.system.build.tags", "release-keys"},
+            {"ro.product.build.type", "user"},
+            {"ro.system_dlkm.build.type", "user"},
+            {"ro.odm.build.type", "user"},
+            {"ro.system.build.type", "user"},
+            {"ro.system_ext.build.type", "user"},
+            {"ro.vendor.build.type", "user"},
+            {"ro.vendor_dlkm.build.type", "user"},
+            {"ro.vendor.boot.warranty_bit", "0"},
+            {"ro.vendor.warranty_bit", "0"},
+            {"vendor.boot.vbmeta.device_state", "locked"},
+            {"vendor.boot.verifiedbootstate", "green"},
+            {"oplusboot.verifiedbootstate", "green"},
+            {"ro.oem_unlock_supported", "0"},
+            {"ro.crypto.state", "encrypted"},
+            {"ro.is_ever_orange", "0"},
+            {"ro.secureboot.devicelock", "1"},
+            {"ro.secureboot.lockstate", "locked"},
+        };
+        for (const auto& [prop_name, prop_value] : props) {
+            std::string error;
+            PropertySetNoSocket(prop_name, prop_value, &error);
+        }
+        weaken_prop_override_security = false;
+    }
+
     update_sys_usb_config();
 }
 
@@ -1460,6 +1517,27 @@ static void HandleInitSocket() {
                 // Always enable usb adb if device is booted with debug ramdisk.
                 update_sys_usb_config();
             }
+
+            {
+                std::string suffix = android::base::GetProperty("ro.boot.slot_suffix", "");
+                std::string path = "/dev/block/by-name/vbmeta" + suffix;
+                int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    uint64_t size = 0;
+                    if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+                        off_t seek_size = lseek(fd, 0, SEEK_END);
+                        if (seek_size >= 0) size = static_cast<uint64_t>(seek_size);
+                    }
+                    close(fd);
+                    if (size > 0) {
+                        weaken_prop_override_security = true;
+                        std::string error;
+                        PropertySetNoSocket("ro.boot.vbmeta.size", std::to_string(size), &error);
+                        weaken_prop_override_security = false;
+                    }
+                }
+            }
+
             InitPropertySet("ro.persistent_properties.ready", "true");
             persistent_properties_loaded = true;
             break;
