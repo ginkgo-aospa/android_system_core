@@ -139,8 +139,6 @@ libinit_cc_defaults {
     product_variables: {
         debuggable: {
             cppflags: [
-                "-USPOOF_SAFETYNET",
-                "-DSPOOF_SAFETYNET=0",
                 "-UALLOW_FIRST_STAGE_CONSOLE",
                 "-DALLOW_FIRST_STAGE_CONSOLE=1",
                 "-UALLOW_LOCAL_PROP_OVERRIDE",
@@ -500,9 +498,6 @@ init_first_stage_cc_defaults {
     product_variables: {
         debuggable: {
             cflags: [
-                "-USPOOF_SAFETYNET",
-                "-DSPOOF_SAFETYNET=0",
-
                 "-UALLOW_FIRST_STAGE_CONSOLE",
                 "-DALLOW_FIRST_STAGE_CONSOLE=1",
 
